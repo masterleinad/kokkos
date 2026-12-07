@@ -50,7 +50,7 @@ jobs:
     - name: build library
       shell: bash
       run: |
-        cmake --build build --parallel 4 --config Release -- -tl:on
+        cmake --build build --parallel 4 --config Release -- -m -verbosity:minimal -clp:Summary
     - name: run tests
       shell: bash
       run: |
@@ -73,7 +73,7 @@ jobs:
     - name: build library
       shell: bash
       run: |
-        cmake --build build --parallel 4 --target kokkoscore -- -tl:on
+        cmake --build build --parallel 4 --target kokkoscore -- -m -verbosity:minimal -clp:Summary
     - name: build and execute example
       shell: bash
       run: |
@@ -96,7 +96,7 @@ jobs:
     - name: build library
       shell: bash
       run: |
-        cmake --build build --parallel 4 --config Release -- -tl:on
+        cmake --build build --parallel 4 --config Release -- -m -verbosity:minimal -clp:Summary
     - name: run tests
       shell: bash
       run: |
