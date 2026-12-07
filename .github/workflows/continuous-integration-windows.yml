@@ -1,6 +1,7 @@
 name: github-windows
 
 on:
+  push:
   workflow_call:
 
 concurrency:
@@ -49,7 +50,7 @@ jobs:
     - name: build library
       shell: bash
       run: |
-        cmake --build build --parallel 4 --config Release
+        cmake --build build --parallel 4 --config Release -- -tl:on
     - name: run tests
       shell: bash
       run: |
@@ -72,7 +73,7 @@ jobs:
     - name: build library
       shell: bash
       run: |
-        cmake --build build --parallel 4 --target kokkoscore
+        cmake --build build --parallel 4 --target kokkoscore -- -tl:on
     - name: build and execute example
       shell: bash
       run: |
@@ -95,7 +96,7 @@ jobs:
     - name: build library
       shell: bash
       run: |
-        cmake --build build --parallel 4 --config Release
+        cmake --build build --parallel 4 --config Release -- -tl:on
     - name: run tests
       shell: bash
       run: |
