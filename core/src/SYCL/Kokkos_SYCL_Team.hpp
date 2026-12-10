@@ -17,6 +17,25 @@
 namespace Kokkos {
 namespace Impl {
 
+/// \brief Vector length known at compile time, for StaticVectorLength.
+///
+/// Vector operations take their vector length either as the run-time value
+/// item.get_local_range(1) or as SYCLStaticVectorLength<N>, which converts to
+/// the same unsigned value but lets strides, masks, and comparisons fold.
+template <int VectorLength>
+struct SYCLStaticVectorLength {
+  constexpr operator unsigned() const { return VectorLength; }
+};
+
+/// True if the vector length is known at compile time to be 1: there is then
+/// nothing to synchronize, shuffle, or broadcast across vector lanes.
+template <class VectorLength>
+inline constexpr bool sycl_vector_length_is_one_v = false;
+
+template <>
+inline constexpr bool sycl_vector_length_is_one_v<SYCLStaticVectorLength<1>> =
+    true;
+
 /**\brief  Team member_type passed to the TeamPolicy closure.
  */
 class SYCLTeamMember {
@@ -311,32 +330,48 @@ class SYCLTeamMember {
   std::enable_if_t<is_reducer<WrappedReducerType>::value> impl_vector_reduce(
       WrappedReducerType const& wrapped_reducer,
       typename WrappedReducerType::value_type& value) const {
-    const auto tidx1   = m_item.get_local_id(1);
-    const auto grange1 = m_item.get_local_range(1);
+    impl_vector_reduce(static_cast<unsigned>(m_item.get_local_range(1)),
+                       wrapped_reducer, value);
+  }
 
-    const auto sg = m_item.get_sub_group();
+  /// vector_length is the run-time vector length or a SYCLStaticVectorLength.
+  template <typename VectorLength, typename WrappedReducerType>
+  void impl_vector_reduce(
+      VectorLength vector_length, WrappedReducerType const& wrapped_reducer,
+      typename WrappedReducerType::value_type& value) const {
+    if constexpr (sycl_vector_length_is_one_v<VectorLength>) {
+      (void)vector_length;
+      (void)wrapped_reducer;
+      (void)value;
+      return;
+    } else {
+      const auto tidx1       = m_item.get_local_id(1);
+      const unsigned grange1 = vector_length;
 
-    if (grange1 == 1) return;
+      const auto sg = m_item.get_sub_group();
 
-    // Intra vector lane shuffle reduction:
-    typename WrappedReducerType::value_type tmp(value);
-    typename WrappedReducerType::value_type tmp2 = tmp;
+      if (grange1 == 1) return;
 
-    for (int i = grange1; (i >>= 1);) {
-      tmp2 = Kokkos::Impl::SYCLReduction::shift_group_left(sg, tmp, i);
-      if (static_cast<int>(tidx1) < i) {
-        wrapped_reducer.join(&tmp, &tmp2);
+      // Intra vector lane shuffle reduction:
+      typename WrappedReducerType::value_type tmp(value);
+      typename WrappedReducerType::value_type tmp2 = tmp;
+
+      for (int i = grange1; (i >>= 1);) {
+        tmp2 = Kokkos::Impl::SYCLReduction::shift_group_left(sg, tmp, i);
+        if (static_cast<int>(tidx1) < i) {
+          wrapped_reducer.join(&tmp, &tmp2);
+        }
       }
+
+      // Broadcast from root lane to all other lanes.
+      // Cannot use "butterfly" algorithm to avoid the broadcast
+      // because floating point summation is not associative
+      // and thus different threads could have different results.
+
+      tmp2 = Kokkos::Impl::SYCLReduction::select_from_group(
+          sg, tmp, (sg.get_local_id() / grange1) * grange1);
+      value = tmp2;
     }
-
-    // Broadcast from root lane to all other lanes.
-    // Cannot use "butterfly" algorithm to avoid the broadcast
-    // because floating point summation is not associative
-    // and thus different threads could have different results.
-
-    tmp2 = Kokkos::Impl::SYCLReduction::select_from_group(
-        sg, tmp, (sg.get_local_id() / grange1) * grange1);
-    value = tmp2;
   }
 
   //----------------------------------------
@@ -363,6 +398,16 @@ class SYCLTeamMember {
   bool impl_avoid_sfinae_warning() const noexcept {
     return m_team_reduce_size > 0 && m_team_reduce != nullptr;
   }
+};
+
+/// \brief Team member of a TeamPolicy with StaticVectorLength<VectorLength>.
+///
+/// A SYCLTeamMember whose vector length (local range 1) is known at compile
+/// time. Operations without an overload for it use the SYCLTeamMember ones.
+template <int VectorLength>
+class SYCLStaticVectorTeamMember : public SYCLTeamMember {
+ public:
+  using SYCLTeamMember::SYCLTeamMember;
 };
 
 }  // namespace Impl
@@ -422,6 +467,15 @@ struct ThreadVectorRangeBoundariesStruct<iType, SYCLTeamMember> {
       : member(arg_thread), start(arg_begin), end(arg_end) {}
 };
 
+// Operations without an overload for it use the SYCLTeamMember range.
+template <typename iType, int VectorLength>
+struct ThreadVectorRangeBoundariesStruct<
+    iType, SYCLStaticVectorTeamMember<VectorLength>>
+    : ThreadVectorRangeBoundariesStruct<iType, SYCLTeamMember> {
+  using ThreadVectorRangeBoundariesStruct<
+      iType, SYCLTeamMember>::ThreadVectorRangeBoundariesStruct;
+};
+
 }  // namespace Impl
 
 template <typename iType>
@@ -474,6 +528,27 @@ ThreadVectorRange(const Impl::SYCLTeamMember& thread, iType1 arg_begin,
       thread, iType(arg_begin), iType(arg_end));
 }
 
+template <typename iType, int VectorLength>
+Impl::ThreadVectorRangeBoundariesStruct<
+    iType, Impl::SYCLStaticVectorTeamMember<VectorLength>>
+ThreadVectorRange(const Impl::SYCLStaticVectorTeamMember<VectorLength>& thread,
+                  iType count) {
+  return Impl::ThreadVectorRangeBoundariesStruct<
+      iType, Impl::SYCLStaticVectorTeamMember<VectorLength>>(thread, count);
+}
+
+template <typename iType1, typename iType2, int VectorLength>
+Impl::ThreadVectorRangeBoundariesStruct<
+    std::common_type_t<iType1, iType2>,
+    Impl::SYCLStaticVectorTeamMember<VectorLength>>
+ThreadVectorRange(const Impl::SYCLStaticVectorTeamMember<VectorLength>& thread,
+                  iType1 arg_begin, iType2 arg_end) {
+  using iType = std::common_type_t<iType1, iType2>;
+  return Impl::ThreadVectorRangeBoundariesStruct<
+      iType, Impl::SYCLStaticVectorTeamMember<VectorLength>>(
+      thread, iType(arg_begin), iType(arg_end));
+}
+
 inline Impl::ThreadSingleStruct<Impl::SYCLTeamMember> PerTeam(
     const Impl::SYCLTeamMember& thread) {
   return Impl::ThreadSingleStruct<Impl::SYCLTeamMember>(thread);
@@ -482,6 +557,13 @@ inline Impl::ThreadSingleStruct<Impl::SYCLTeamMember> PerTeam(
 inline Impl::VectorSingleStruct<Impl::SYCLTeamMember> PerThread(
     const Impl::SYCLTeamMember& thread) {
   return Impl::VectorSingleStruct<Impl::SYCLTeamMember>(thread);
+}
+
+template <int VectorLength>
+inline Impl::VectorSingleStruct<Impl::SYCLStaticVectorTeamMember<VectorLength>>
+PerThread(const Impl::SYCLStaticVectorTeamMember<VectorLength>& thread) {
+  return Impl::VectorSingleStruct<
+      Impl::SYCLStaticVectorTeamMember<VectorLength>>(thread);
 }
 
 //----------------------------------------------------------------------------
@@ -752,6 +834,38 @@ std::enable_if_t<!Kokkos::is_reducer<ValueType>::value> parallel_reduce(
 
 //----------------------------------------------------------------------------
 
+namespace Impl {
+
+/// \brief parallel_for(ThreadVectorRange) over [start, end): lane l runs
+///        l, l + vector_length, ..., then the vector lanes synchronize.
+///        vector_length is the run-time length or a SYCLStaticVectorLength.
+template <class VectorLength, typename iType, class Closure>
+void sycl_thread_vector_for(const SYCLTeamMember& member,
+                            VectorLength vector_length, iType start, iType end,
+                            const Closure& closure) {
+  if constexpr (sycl_vector_length_is_one_v<VectorLength>) {
+    (void)member;
+    (void)vector_length;
+    for (iType i = start; i < end; ++i) closure(i);
+  } else {
+    const iType tidx1   = member.item().get_local_id(1);
+    const iType grange1 = vector_length;
+
+    for (iType i = start + tidx1; i < end; i += grange1) closure(i);
+
+    // FIXME_SYCL We only should fence active threads here but this not yet
+    // available in the compiler. We need
+    // https://github.com/intel/llvm/pull/4904 or
+    // https://github.com/intel/llvm/pull/4903 for that. The current
+    // implementation leads to a deadlock only for SYCL+CUDA if not all threads
+    // in a subgroup see this barrier. For SYCL on Intel GPUs, the subgroup
+    // barrier is essentially a no-op (only a memory fence), though.
+    sycl::group_barrier(member.item().get_sub_group());
+  }
+}
+
+}  // namespace Impl
+
 /** \brief  Intra-thread vector parallel_for.
  *
  *  Executes closure(iType i) for each i=[0..N)
@@ -762,23 +876,91 @@ template <typename iType, class Closure>
 void parallel_for(const Impl::ThreadVectorRangeBoundariesStruct<
                       iType, Impl::SYCLTeamMember>& loop_boundaries,
                   const Closure& closure) {
-  const iType tidx1   = loop_boundaries.member.item().get_local_id(1);
-  const iType grange1 = loop_boundaries.member.item().get_local_range(1);
+  Impl::sycl_thread_vector_for(
+      loop_boundaries.member,
+      static_cast<unsigned>(loop_boundaries.member.item().get_local_range(1)),
+      loop_boundaries.start, loop_boundaries.end, closure);
+}
 
-  for (iType i = loop_boundaries.start + tidx1; i < loop_boundaries.end;
-       i += grange1)
-    closure(i);
-
-  // FIXME_SYCL We only should fence active threads here but this not yet
-  // available in the compiler. We need https://github.com/intel/llvm/pull/4904
-  // or https://github.com/intel/llvm/pull/4903 for that. The current
-  // implementation leads to a deadlock only for SYCL+CUDA if not all threads in
-  // a subgroup see this barrier. For SYCL on Intel GPUs, the subgroup barrier
-  // is essentially a no-op (only a memory fence), though.
-  sycl::group_barrier(loop_boundaries.member.item().get_sub_group());
+template <typename iType, int VectorLength, class Closure>
+void parallel_for(
+    const Impl::ThreadVectorRangeBoundariesStruct<
+        iType, Impl::SYCLStaticVectorTeamMember<VectorLength>>& loop_boundaries,
+    const Closure& closure) {
+  Impl::sycl_thread_vector_for(
+      loop_boundaries.member, Impl::SYCLStaticVectorLength<VectorLength>{},
+      loop_boundaries.start, loop_boundaries.end, closure);
 }
 
 //----------------------------------------------------------------------------
+
+namespace Impl {
+
+/// \brief Accumulate closure(i, value) over the calling lane's share of
+///        [start, end), then reduce across the vector lanes; every lane
+///        receives the result.
+template <class VectorLength, typename iType, class Closure,
+          class WrappedReducerType>
+void sycl_thread_vector_reduce(const SYCLTeamMember& member,
+                               VectorLength vector_length, iType start,
+                               iType end, Closure const& closure,
+                               WrappedReducerType const& wrapped_reducer,
+                               typename WrappedReducerType::value_type& value) {
+  wrapped_reducer.init(&value);
+
+  if constexpr (sycl_vector_length_is_one_v<VectorLength>) {
+    for (iType i = start; i < end; ++i) closure(i, value);
+  } else {
+    const iType tidx1   = member.item().get_local_id(1);
+    const iType grange1 = vector_length;
+    for (iType i = start + tidx1; i < end; i += grange1) closure(i, value);
+  }
+
+  member.impl_vector_reduce(vector_length, wrapped_reducer, value);
+}
+
+template <class VectorLength, typename iType, class Closure, class ReducerType>
+void sycl_thread_vector_reduce_into_reducer(const SYCLTeamMember& member,
+                                            VectorLength vector_length,
+                                            iType start, iType end,
+                                            Closure const& closure,
+                                            ReducerType const& reducer) {
+  using value_type            = typename ReducerType::value_type;
+  using functor_analysis_type = typename Impl::FunctorAnalysis<
+      Impl::FunctorPatternInterface::REDUCE,
+      TeamPolicy<typename SYCLTeamMember::execution_space>, ReducerType,
+      value_type>;
+  using wrapped_reducer_type = typename functor_analysis_type::Reducer;
+
+  wrapped_reducer_type wrapped_reducer(reducer);
+  value_type value;
+  sycl_thread_vector_reduce(member, vector_length, start, end, closure,
+                            wrapped_reducer, value);
+  wrapped_reducer.final(&value);
+  reducer.reference() = value;
+}
+
+template <class VectorLength, typename iType, class Closure, typename ValueType>
+void sycl_thread_vector_reduce_into_value(const SYCLTeamMember& member,
+                                          VectorLength vector_length,
+                                          iType start, iType end,
+                                          Closure const& closure,
+                                          ValueType& result) {
+  using functor_analysis_type = typename Impl::FunctorAnalysis<
+      Impl::FunctorPatternInterface::REDUCE,
+      TeamPolicy<typename SYCLTeamMember::execution_space>, Closure, ValueType>;
+  using wrapped_reducer_type = typename functor_analysis_type::Reducer;
+  using value_type           = typename wrapped_reducer_type::value_type;
+
+  wrapped_reducer_type wrapped_reducer(closure);
+  value_type value;
+  sycl_thread_vector_reduce(member, vector_length, start, end, closure,
+                            wrapped_reducer, value);
+  wrapped_reducer.final(&value);
+  result = value;
+}
+
+}  // namespace Impl
 
 /** \brief  Intra-thread vector parallel_reduce.
  *
@@ -796,69 +978,127 @@ std::enable_if_t<is_reducer<ReducerType>::value> parallel_reduce(
     Impl::ThreadVectorRangeBoundariesStruct<iType, Impl::SYCLTeamMember> const&
         loop_boundaries,
     Closure const& closure, ReducerType const& reducer) {
-  using value_type            = typename ReducerType::value_type;
-  using functor_analysis_type = typename Impl::FunctorAnalysis<
-      Impl::FunctorPatternInterface::REDUCE,
-      TeamPolicy<typename Impl::SYCLTeamMember::execution_space>, ReducerType,
-      value_type>;
-  using wrapped_reducer_type = typename functor_analysis_type::Reducer;
-
-  wrapped_reducer_type wrapped_reducer(reducer);
-  value_type value;
-  wrapped_reducer.init(&value);
-
-  const iType tidx1   = loop_boundaries.member.item().get_local_id(1);
-  const iType grange1 = loop_boundaries.member.item().get_local_range(1);
-
-  for (iType i = loop_boundaries.start + tidx1; i < loop_boundaries.end;
-       i += grange1)
-    closure(i, value);
-
-  loop_boundaries.member.impl_vector_reduce(wrapped_reducer, value);
-  wrapped_reducer.final(&value);
-  reducer.reference() = value;
+  Impl::sycl_thread_vector_reduce_into_reducer(
+      loop_boundaries.member,
+      static_cast<unsigned>(loop_boundaries.member.item().get_local_range(1)),
+      loop_boundaries.start, loop_boundaries.end, closure, reducer);
 }
 
-/** \brief  Intra-thread vector parallel_reduce.
- *
- *  Calls closure(iType i, ValueType & val) for each i=[0..N).
- *
- *  The range [0..N) is mapped to all vector lanes of
- *  the calling thread and a reduction of val is performed using +=
- *  and output into result.
- *
- *  The identity value for the += operator is assumed to be the default
- *  constructed value.
- */
+template <typename iType, int VectorLength, class Closure, class ReducerType>
+std::enable_if_t<is_reducer<ReducerType>::value> parallel_reduce(
+    Impl::ThreadVectorRangeBoundariesStruct<
+        iType, Impl::SYCLStaticVectorTeamMember<VectorLength>> const&
+        loop_boundaries,
+    Closure const& closure, ReducerType const& reducer) {
+  Impl::sycl_thread_vector_reduce_into_reducer(
+      loop_boundaries.member, Impl::SYCLStaticVectorLength<VectorLength>{},
+      loop_boundaries.start, loop_boundaries.end, closure, reducer);
+}
+
 template <typename iType, class Closure, typename ValueType>
 std::enable_if_t<!is_reducer<ValueType>::value> parallel_reduce(
     Impl::ThreadVectorRangeBoundariesStruct<iType, Impl::SYCLTeamMember> const&
         loop_boundaries,
     Closure const& closure, ValueType& result) {
-  using functor_analysis_type = typename Impl::FunctorAnalysis<
-      Impl::FunctorPatternInterface::REDUCE,
-      TeamPolicy<typename Impl::SYCLTeamMember::execution_space>, Closure,
-      ValueType>;
-  using wrapped_reducer_type = typename functor_analysis_type::Reducer;
-  using value_type           = typename wrapped_reducer_type::value_type;
+  Impl::sycl_thread_vector_reduce_into_value(
+      loop_boundaries.member,
+      static_cast<unsigned>(loop_boundaries.member.item().get_local_range(1)),
+      loop_boundaries.start, loop_boundaries.end, closure, result);
+}
 
-  wrapped_reducer_type wrapped_reducer(closure);
-  value_type value;
-  wrapped_reducer.init(&value);
-
-  const iType tidx1 = loop_boundaries.member.item().get_local_id(1);
-  const int grange1 = loop_boundaries.member.item().get_local_range(1);
-
-  for (iType i = loop_boundaries.start + tidx1; i < loop_boundaries.end;
-       i += grange1)
-    closure(i, value);
-
-  loop_boundaries.member.impl_vector_reduce(wrapped_reducer, value);
-  wrapped_reducer.final(&value);
-  result = value;
+template <typename iType, int VectorLength, class Closure, typename ValueType>
+std::enable_if_t<!is_reducer<ValueType>::value> parallel_reduce(
+    Impl::ThreadVectorRangeBoundariesStruct<
+        iType, Impl::SYCLStaticVectorTeamMember<VectorLength>> const&
+        loop_boundaries,
+    Closure const& closure, ValueType& result) {
+  Impl::sycl_thread_vector_reduce_into_value(
+      loop_boundaries.member, Impl::SYCLStaticVectorLength<VectorLength>{},
+      loop_boundaries.start, loop_boundaries.end, closure, result);
 }
 
 //----------------------------------------------------------------------------
+
+namespace Impl {
+
+/// \brief parallel_scan(ThreadVectorRange) over [start, end) with a reducer.
+///        vector_length is the run-time length or a SYCLStaticVectorLength; a
+///        length of 1 runs serially without shuffles.
+template <class VectorLength, typename iType, class Closure,
+          typename ReducerType>
+void sycl_thread_vector_scan(const SYCLTeamMember& member,
+                             VectorLength vector_length, iType start, iType end,
+                             const Closure& closure,
+                             const ReducerType& reducer) {
+  (void)vector_length;
+  using value_type = typename Kokkos::Impl::FunctorAnalysis<
+      Kokkos::Impl::FunctorPatternInterface::SCAN, void, Closure,
+      void>::value_type;
+
+  value_type accum;
+  reducer.init(accum);
+  if constexpr (sycl_vector_length_is_one_v<VectorLength>) {
+    for (iType i = start; i < end; ++i) closure(i, accum, true);
+    reducer.reference() = accum;
+    return;
+  } else {
+    const value_type identity = accum;
+
+    // Loop through boundaries by vector-length chunks must scan at each
+    // iteration
+
+    // All thread "lanes" must loop the same number of times.
+    // Determine an loop end for all thread "lanes."
+    // Requires:
+    //   grange1 is power of two and thus
+    //     ( end % grange1 ) == ( end & ( grange1 - 1 ) )
+    //   1 <= grange1 <= sub_group size
+
+    const iType tidx1   = member.item().get_local_id(1);
+    const iType grange1 = vector_length;
+
+    const int mask  = grange1 - 1;
+    const iType rem = (end - start) & mask;  // == (end - start) % grange1
+    const iType padded_end  = end + (rem ? grange1 - rem : 0);
+    const auto sg           = member.item().get_sub_group();
+    const int vector_offset = (sg.get_local_id() / grange1) * grange1;
+
+    for (iType i = start + tidx1; i < padded_end; i += grange1) {
+      value_type val = identity;
+
+      // First acquire per-lane contributions.
+      // This sets i's val to i-1's contribution to make the latter shfl_up an
+      // exclusive scan -- the final accumulation of i's val will be included in
+      // the second closure call later.
+      if (i - 1 < end && tidx1 > 0) closure(i - 1, val, false);
+
+      // Bottom up exclusive scan in triangular pattern where each SYCL thread
+      // is the root of a reduction tree from the zeroth "lane" to itself.
+      //  [t] += [t-1] if t >= 1
+      //  [t] += [t-2] if t >= 2
+      //  [t] += [t-4] if t >= 4
+      //  ...
+      for (int j = 1; j < static_cast<int>(grange1); j <<= 1) {
+        value_type tmp =
+            Kokkos::Impl::SYCLReduction::shift_group_right(sg, val, j);
+        if (j <= static_cast<int>(tidx1)) {
+          reducer.join(val, tmp);
+        }
+      }
+
+      // Include accumulation
+      reducer.join(val, accum);
+
+      // Update i's contribution into the val and add it to accum for next round
+      if (i < end) closure(i, val, true);
+      accum = Kokkos::Impl::SYCLReduction::select_from_group(
+          sg, val, mask + vector_offset);
+    }
+    reducer.reference() = accum;
+  }
+}
+
+}  // namespace Impl
 
 /** \brief  Intra-thread vector parallel exclusive prefix sum with reducer.
  *
@@ -873,65 +1113,20 @@ std::enable_if_t<Kokkos::is_reducer<ReducerType>::value> parallel_scan(
     const Impl::ThreadVectorRangeBoundariesStruct<iType, Impl::SYCLTeamMember>&
         loop_boundaries,
     const Closure& closure, const ReducerType& reducer) {
-  using value_type = typename Kokkos::Impl::FunctorAnalysis<
-      Kokkos::Impl::FunctorPatternInterface::SCAN, void, Closure,
-      void>::value_type;
+  Impl::sycl_thread_vector_scan(
+      loop_boundaries.member,
+      static_cast<unsigned>(loop_boundaries.member.item().get_local_range(1)),
+      loop_boundaries.start, loop_boundaries.end, closure, reducer);
+}
 
-  value_type accum;
-  reducer.init(accum);
-  const value_type identity = accum;
-
-  // Loop through boundaries by vector-length chunks must scan at each iteration
-
-  // All thread "lanes" must loop the same number of times.
-  // Determine an loop end for all thread "lanes."
-  // Requires:
-  //   grange1 is power of two and thus
-  //     ( end % grange1 ) == ( end & ( grange1 - 1 ) )
-  //   1 <= grange1 <= sub_group size
-
-  const iType tidx1   = loop_boundaries.member.item().get_local_id(1);
-  const iType grange1 = loop_boundaries.member.item().get_local_range(1);
-
-  const int mask  = grange1 - 1;
-  const iType rem = (loop_boundaries.end - loop_boundaries.start) &
-                    mask;  // == (end - start) % grange1
-  const iType end         = loop_boundaries.end + (rem ? grange1 - rem : 0);
-  const auto sg           = loop_boundaries.member.item().get_sub_group();
-  const int vector_offset = (sg.get_local_id() / grange1) * grange1;
-
-  for (iType i = loop_boundaries.start + tidx1; i < end; i += grange1) {
-    value_type val = identity;
-
-    // First acquire per-lane contributions.
-    // This sets i's val to i-1's contribution to make the latter shfl_up an
-    // exclusive scan -- the final accumulation of i's val will be included in
-    // the second closure call later.
-    if (i - 1 < loop_boundaries.end && tidx1 > 0) closure(i - 1, val, false);
-
-    // Bottom up exclusive scan in triangular pattern where each SYCL thread is
-    // the root of a reduction tree from the zeroth "lane" to itself.
-    //  [t] += [t-1] if t >= 1
-    //  [t] += [t-2] if t >= 2
-    //  [t] += [t-4] if t >= 4
-    //  ...
-    for (int j = 1; j < static_cast<int>(grange1); j <<= 1) {
-      value_type tmp =
-          Kokkos::Impl::SYCLReduction::shift_group_right(sg, val, j);
-      if (j <= static_cast<int>(tidx1)) {
-        reducer.join(val, tmp);
-      }
-    }
-
-    // Include accumulation
-    reducer.join(val, accum);
-
-    // Update i's contribution into the val and add it to accum for next round
-    if (i < loop_boundaries.end) closure(i, val, true);
-    accum = Kokkos::Impl::SYCLReduction::select_from_group(
-        sg, val, mask + vector_offset);
-  }
-  reducer.reference() = accum;
+template <typename iType, int VectorLength, class Closure, typename ReducerType>
+std::enable_if_t<Kokkos::is_reducer<ReducerType>::value> parallel_scan(
+    const Impl::ThreadVectorRangeBoundariesStruct<
+        iType, Impl::SYCLStaticVectorTeamMember<VectorLength>>& loop_boundaries,
+    const Closure& closure, const ReducerType& reducer) {
+  Impl::sycl_thread_vector_scan(
+      loop_boundaries.member, Impl::SYCLStaticVectorLength<VectorLength>{},
+      loop_boundaries.start, loop_boundaries.end, closure, reducer);
 }
 
 /** \brief  Intra-thread vector parallel exclusive prefix sum.
@@ -942,9 +1137,10 @@ std::enable_if_t<Kokkos::is_reducer<ReducerType>::value> parallel_scan(
  *  thread and a scan operation is performed.
  *  The last call to closure has final == true.
  */
-template <typename iType, class Closure>
+template <typename iType, class TeamMemberType, class Closure>
+  requires(std::is_base_of_v<Impl::SYCLTeamMember, TeamMemberType>)
 void parallel_scan(const Impl::ThreadVectorRangeBoundariesStruct<
-                       iType, Impl::SYCLTeamMember>& loop_boundaries,
+                       iType, TeamMemberType>& loop_boundaries,
                    const Closure& closure) {
   using value_type = typename Kokkos::Impl::FunctorAnalysis<
       Kokkos::Impl::FunctorPatternInterface::SCAN, void, Closure,
@@ -961,9 +1157,11 @@ void parallel_scan(const Impl::ThreadVectorRangeBoundariesStruct<
  *  thread and a scan operation is performed.
  *  The last call to closure has final == true.
  */
-template <typename iType, class Closure, typename ValueType>
+template <typename iType, class TeamMemberType, class Closure,
+          typename ValueType>
+  requires(std::is_base_of_v<Impl::SYCLTeamMember, TeamMemberType>)
 void parallel_scan(const Impl::ThreadVectorRangeBoundariesStruct<
-                       iType, Impl::SYCLTeamMember>& loop_boundaries,
+                       iType, TeamMemberType>& loop_boundaries,
                    const Closure& closure, ValueType& return_val) {
   // Extract ValueType from the Closure
   using closure_value_type = typename Kokkos::Impl::FunctorAnalysis<
@@ -982,10 +1180,64 @@ void parallel_scan(const Impl::ThreadVectorRangeBoundariesStruct<
 
 namespace Kokkos {
 
+namespace Impl {
+
+/// \brief single(PerThread): lambda() runs on the first vector lane.
+template <class VectorLength, class FunctorType>
+void sycl_vector_single(const SYCLTeamMember& member, VectorLength,
+                        const FunctorType& lambda) {
+  if constexpr (sycl_vector_length_is_one_v<VectorLength>) {
+    (void)member;
+    lambda();
+  } else {
+    if (member.item().get_local_id(1) == 0) lambda();
+  }
+}
+
+/// \brief single(PerThread) with a value: lambda(val) runs on the first vector
+///        lane, which then broadcasts val to the other lanes.
+template <class VectorLength, class FunctorType, class ValueType>
+void sycl_vector_single(const SYCLTeamMember& member,
+                        VectorLength vector_length, const FunctorType& lambda,
+                        ValueType& val) {
+  if constexpr (sycl_vector_length_is_one_v<VectorLength>) {
+    (void)member;
+    (void)vector_length;
+    lambda(val);
+  } else {
+    const sycl::nd_item<2> item = member.item();
+    const unsigned grange1      = vector_length;
+    const auto sg               = item.get_sub_group();
+    if (item.get_local_id(1) == 0) lambda(val);
+    // FIXME_SYCL oneAPI broke pointer support in sycl::select_from_group past
+    // the 2025.0.0 release. It's supposed to be fixed in the 2025.2.0 release.
+    if constexpr (std::is_pointer_v<ValueType>) {
+      uintptr_t tmp = reinterpret_cast<uintptr_t>(val);
+      tmp           = Kokkos::Impl::SYCLReduction::select_from_group(
+          sg, tmp, (sg.get_local_id() / grange1) * grange1);
+      val = reinterpret_cast<ValueType>(tmp);
+    } else {
+      val = Kokkos::Impl::SYCLReduction::select_from_group(
+          sg, val, (sg.get_local_id() / grange1) * grange1);
+    }
+  }
+}
+
+}  // namespace Impl
+
 template <class FunctorType>
 void single(const Impl::VectorSingleStruct<Impl::SYCLTeamMember>& single_struct,
             const FunctorType& lambda) {
-  if (single_struct.team_member.item().get_local_id(1) == 0) lambda();
+  Impl::sycl_vector_single(single_struct.team_member, 0u, lambda);
+}
+
+template <int VectorLength, class FunctorType>
+void single(const Impl::VectorSingleStruct<
+                Impl::SYCLStaticVectorTeamMember<VectorLength>>& single_struct,
+            const FunctorType& lambda) {
+  Impl::sycl_vector_single(single_struct.team_member,
+                           Impl::SYCLStaticVectorLength<VectorLength>{},
+                           lambda);
 }
 
 template <class FunctorType>
@@ -997,21 +1249,20 @@ void single(const Impl::ThreadSingleStruct<Impl::SYCLTeamMember>& single_struct,
 template <class FunctorType, class ValueType>
 void single(const Impl::VectorSingleStruct<Impl::SYCLTeamMember>& single_struct,
             const FunctorType& lambda, ValueType& val) {
-  const sycl::nd_item<2> item = single_struct.team_member.item();
-  const auto grange1          = item.get_local_range(1);
-  const auto sg               = item.get_sub_group();
-  if (item.get_local_id(1) == 0) lambda(val);
-  // FIXME_SYCL oneAPI broke pointer support in sycl::select_from_group past the
-  // 2025.0.0 release. It's supposed to be fixed in the 2025.2.0 release.
-  if constexpr (std::is_pointer_v<ValueType>) {
-    uintptr_t tmp = reinterpret_cast<uintptr_t>(val);
-    tmp           = Kokkos::Impl::SYCLReduction::select_from_group(
-        sg, tmp, (sg.get_local_id() / grange1) * grange1);
-    val = reinterpret_cast<ValueType>(tmp);
-  } else {
-    val = Kokkos::Impl::SYCLReduction::select_from_group(
-        sg, val, (sg.get_local_id() / grange1) * grange1);
-  }
+  Impl::sycl_vector_single(
+      single_struct.team_member,
+      static_cast<unsigned>(
+          single_struct.team_member.item().get_local_range(1)),
+      lambda, val);
+}
+
+template <int VectorLength, class FunctorType, class ValueType>
+void single(const Impl::VectorSingleStruct<
+                Impl::SYCLStaticVectorTeamMember<VectorLength>>& single_struct,
+            const FunctorType& lambda, ValueType& val) {
+  Impl::sycl_vector_single(single_struct.team_member,
+                           Impl::SYCLStaticVectorLength<VectorLength>{}, lambda,
+                           val);
 }
 
 template <class FunctorType, class ValueType>

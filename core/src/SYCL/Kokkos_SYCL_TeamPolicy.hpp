@@ -22,6 +22,14 @@ class Kokkos::Impl::TeamPolicyInternal<Kokkos::SYCL, Properties...>
   friend class TeamPolicyInternal;
 
  private:
+  // 0 means the vector length is only known at run time
+  static constexpr int static_vector_length =
+      traits::static_vector_length::vector_length;
+  static_assert(
+      static_vector_length == 0 ||
+          Kokkos::has_single_bit(static_cast<unsigned>(static_vector_length)),
+      "Kokkos::TeamPolicy<SYCL>: StaticVectorLength must be a power of 2");
+
   typename traits::execution_space m_space;
   int m_league_size;
   int m_team_size;
@@ -48,6 +56,20 @@ class Kokkos::Impl::TeamPolicyInternal<Kokkos::SYCL, Properties...>
     m_space                  = p.m_space;
     m_tune_team_size         = p.m_tune_team_size;
     m_tune_vector_length     = p.m_tune_vector_length;
+
+    // A source that asked for AUTO gets N, like AUTO does at construction
+    if constexpr (static_vector_length != 0) {
+      if (m_tune_vector_length) {
+        m_vector_length      = static_vector_length;
+        m_tune_vector_length = false;
+      } else if (m_vector_length != static_vector_length) {
+        std::stringstream error;
+        error << "Kokkos::TeamPolicy<SYCL>: Converted policy has vector length "
+              << m_vector_length << ", which does not match StaticVectorLength "
+              << static_vector_length;
+        Kokkos::abort(error.str().c_str());
+      }
+    }
   }
 
   template <typename FunctorType>
@@ -183,7 +205,7 @@ class Kokkos::Impl::TeamPolicyInternal<Kokkos::SYCL, Properties...>
       : m_space(),
         m_league_size(0),
         m_team_size(-1),
-        m_vector_length(0),
+        m_vector_length(static_vector_length),
         m_team_scratch_size{0, 0},
         m_thread_scratch_size{0, 0},
         m_chunk_size(vector_length_max()),
@@ -196,12 +218,26 @@ class Kokkos::Impl::TeamPolicyInternal<Kokkos::SYCL, Properties...>
       : m_space(std::move(space)),
         m_league_size(league_size_),
         m_team_size(team_size_request),
-        m_vector_length(determine_vector_length(vector_length_request)),
+        m_vector_length(static_vector_length != 0
+                            ? static_vector_length
+                            : determine_vector_length(vector_length_request)),
         m_team_scratch_size{0, 0},
         m_thread_scratch_size{0, 0},
         m_chunk_size(vector_length_max()),
         m_tune_team_size(bool(team_size_request <= 0)),
-        m_tune_vector_length(bool(vector_length_request <= 0)) {
+        m_tune_vector_length(static_vector_length == 0 &&
+                             bool(vector_length_request <= 0)) {
+    if constexpr (static_vector_length != 0) {
+      // Unlike run-time lengths, a static one is not silently clamped
+      if (static_vector_length > vector_length_max()) {
+        std::stringstream error;
+        error << "Kokkos::TeamPolicy<SYCL>: StaticVectorLength "
+              << static_vector_length
+              << " exceeds the maximum vector length of the device, "
+              << vector_length_max();
+        Kokkos::abort(error.str().c_str());
+      }
+    }
     // FIXME_SYCL Check that league size is permissible,
     // https://github.com/intel/llvm/pull/4064
 
@@ -312,7 +348,9 @@ class Kokkos::Impl::TeamPolicyInternal<Kokkos::SYCL, Properties...>
     return *this;
   }
 
-  using member_type = Kokkos::Impl::SYCLTeamMember;
+  using member_type = std::conditional_t<
+      static_vector_length == 0, Kokkos::Impl::SYCLTeamMember,
+      Kokkos::Impl::SYCLStaticVectorTeamMember<static_vector_length>>;
 
  protected:
   template <class FunctorType>
