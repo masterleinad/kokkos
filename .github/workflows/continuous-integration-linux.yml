@@ -194,7 +194,6 @@ jobs:
             g++-riscv64-linux-gnu \
             gcc-riscv64-linux-gnu \
             qemu-user \
-            qemu-user-static \
             binfmt-support
 
       - name: Configure Kokkos
