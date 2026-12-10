@@ -192,8 +192,7 @@ jobs:
             cmake \
             ninja-build \
             g++-riscv64-linux-gnu \
-            qemu-user \
-            binfmt-support
+            qemu-user-binfmt
 
       - name: Configure Kokkos
         run: |
