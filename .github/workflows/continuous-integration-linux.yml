@@ -177,3 +177,47 @@ jobs:
           cmake --build builddir
           export CTEST_OUTPUT_ON_FAILURE=1
           cmake --build builddir --target test
+
+  RISC-V:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install RISC-V cross-toolchain and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake \
+            ninja-build \
+            g++-riscv64-linux-gnu \
+            gcc-riscv64-linux-gnu \
+            qemu-user \
+            qemu-user-static \
+            binfmt-support
+
+      - name: Configure Kokkos
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=riscv64 \
+            -DCMAKE_C_COMPILER=riscv64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=riscv64-linux-gnu-g++ \
+            -DCMAKE_FIND_ROOT_PATH=/usr/riscv64-linux-gnu \
+            -DCMAKE_CROSSCOMPILING_EMULATOR=/usr/bin/qemu-riscv64-static \
+            -DKokkos_KOKKOS_ARCH_RISCV_RVA22V=ON \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DBUILD_SHARED_LIBS=ON \
+            -DKokkos_ENABLE_SERIAL=ON \
+            -DKokkos_ENABLE_OPENMP=ON \
+            -DKokkos_ENABLE_TESTS=ON \
+            -DKokkos_ENABLE_COMPILER_WARNINGS=ON \
+            -DCMAKE_CXX_FLAGS="-Werror" \
+      - name: Build
+        run: |
+          cmake --build builddir --parallel $(nproc)
+      - name: Tests
+        working-directory: builddir
+        env:
+          QEMU_LD_PREFIX: /usr/riscv64-linux-gnu
+        run: ctest --output-on-failure
